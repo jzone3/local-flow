@@ -412,4 +412,26 @@ expect(FnKeyAction.doNothing.note == nil, "fn action: no note only for an explic
 expect(FnKeyAction(usageType: nil).note != nil, "fn action: unset shows the note")
 expect(FnKeyAction.showEmoji.note ?? "", "Pressing Fn also opens Emoji & Symbols.", "fn action: emoji note")
 
+// TapTracker
+var taps = TapTracker()
+taps.pressed(at: 10.00)
+expect(!taps.released(at: 10.08), "taps: one tap is not a double-tap")
+taps.pressed(at: 10.20)
+expect(taps.released(at: 10.28), "taps: two quick taps")
+taps.pressed(at: 10.40)
+expect(!taps.released(at: 10.48), "taps: a third tap starts over")
+taps.reset()
+taps.pressed(at: 20.0)
+expect(!taps.released(at: 20.6), "taps: a hold is not a tap")
+taps.pressed(at: 20.7)
+expect(!taps.released(at: 20.78), "taps: a tap after a hold is the first tap")
+taps.pressed(at: 21.5)
+expect(!taps.released(at: 21.58), "taps: two taps too far apart")
+taps.reset()
+taps.pressed(at: 30.0)
+_ = taps.released(at: 30.08)
+taps.reset()
+taps.pressed(at: 30.2)
+expect(!taps.released(at: 30.28), "taps: a shortcut in between starts over")
+
 if failures == 0 { print("core tests passed") } else { print("\(failures) failure(s)"); exit(1) }

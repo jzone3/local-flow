@@ -6,8 +6,10 @@ import Carbon.HIToolbox
 /// With Accessibility granted this is a CGEvent tap, which sees every key (Esc included) and can swallow the ones
 /// it handles; without it, NSEvent monitors see modifier keys everywhere but other keys only in Local Flow's windows.
 final class HotkeyMonitor {
-    var onPress: (() -> Void)?
-    var onRelease: (() -> Void)?
+    /// Both carry the key event's own time (`NSEvent.timestamp`, seconds since boot): the handlers run later, after
+    /// whatever the main thread was busy with, so the time they run at says nothing about how long the key was held.
+    var onPress: ((TimeInterval) -> Void)?
+    var onRelease: ((TimeInterval) -> Void)?
     var onCancel: (() -> Void)?  // Esc while holding
     var onChord: (() -> Void)?  // another key pressed while a lone-modifier hotkey is held (Fn+E, Fn+←…)
 
@@ -81,21 +83,21 @@ final class HotkeyMonitor {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let wanted = NSEvent.ModifierFlags(rawValue: hotkey.modifiers)
             let pressed = flags.contains(wanted)
-            if pressed, !isDown { isDown = true; onPress?() }
-            else if !pressed, isDown { isDown = false; onRelease?() }
+            if pressed, !isDown { isDown = true; onPress?(event.timestamp) }
+            else if !pressed, isDown { isDown = false; onRelease?(event.timestamp) }
             return true
         }
         guard event.keyCode == hotkey.keyCode else { return false }
         let flags = Hotkey.comboModifiers(event.modifierFlags.rawValue)
         switch event.type {
         case .keyDown where !event.isARepeat && flags == hotkey.modifiers:
-            if !isDown { isDown = true; onPress?() }
+            if !isDown { isDown = true; onPress?(event.timestamp) }
             return true
         case .keyDown where event.isARepeat && isDown:
             return true
         case .keyUp where isDown:
             isDown = false
-            onRelease?()
+            onRelease?(event.timestamp)
             return true
         default:
             return false
