@@ -36,11 +36,8 @@ final class DictationController: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var startedAt: Date?
     private var profile: CleanupProfile = .standard
-    private var pressedAt: Date?
-    private var lastTapAt: Date?
+    private var taps = TapTracker()
     private var ignoreNextRelease = false
-    private let tapMaxHold: TimeInterval = 0.3
-    private let doubleTapWindow: TimeInterval = 0.5
     static let copiedMessage = "Copied to the clipboard."
     private static let microphoneOff = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone."
 
@@ -57,8 +54,8 @@ final class DictationController: ObservableObject {
     func start() {
         // Off the event tap's callback: starting the mic can stall in CoreAudio, and a tap that does not return
         // promptly is disabled by the system, which took the hotkey and the menu bar item with it.
-        hotkey.onPress = { [weak self] in DispatchQueue.main.async { self?.hotkeyPressed() } }
-        hotkey.onRelease = { [weak self] in DispatchQueue.main.async { self?.hotkeyReleased() } }
+        hotkey.onPress = { [weak self] time in DispatchQueue.main.async { self?.hotkeyPressed(at: time) } }
+        hotkey.onRelease = { [weak self] time in DispatchQueue.main.async { self?.hotkeyReleased(at: time) } }
         hotkey.onCancel = { [weak self] in DispatchQueue.main.async { self?.cancel() } }
         hotkey.onChord = { [weak self] in DispatchQueue.main.async { self?.hotkeyChorded() } }
         hotkey.start()
@@ -94,33 +91,31 @@ final class DictationController: ObservableObject {
         if hasAccessibility, !hotkey.usesEventTap { hotkey.start() }  // upgrade to the event tap once trusted
     }
 
-    private func hotkeyPressed() {
+    /// `time` is when the key event happened, not when this runs: opening the mic blocks the main thread (over a
+    /// second for Bluetooth headphones), and timing taps from here made every tap on a slow mic look like a hold.
+    private func hotkeyPressed(at time: TimeInterval) {
         if handsFree {
             ignoreNextRelease = true
             endRecording()
             return
         }
-        pressedAt = Date()
+        taps.pressed(at: time)
         beginRecording()
     }
 
-    private func hotkeyReleased() {
+    private func hotkeyReleased(at time: TimeInterval) {
         if ignoreNextRelease { ignoreNextRelease = false; return }
-        let now = Date()
-        let wasTap = pressedAt.map { now.timeIntervalSince($0) < tapMaxHold } ?? false
-        if wasTap, let last = lastTapAt, now.timeIntervalSince(last) < doubleTapWindow, state == .listening {
+        if taps.released(at: time), state == .listening {
             handsFree = true
             hotkey.escapeArmed = true
-            lastTapAt = nil
             return
         }
-        lastTapAt = wasTap ? now : nil
         endRecording()
     }
 
     /// Fn+E, Fn+Delete and the like: the user wanted the shortcut, so drop the recording without a trace.
     private func hotkeyChorded() {
-        lastTapAt = nil
+        taps.reset()
         ignoreNextRelease = false
         cancel()
     }
