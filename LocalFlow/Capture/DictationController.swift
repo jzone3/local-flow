@@ -34,6 +34,7 @@ final class DictationController: ObservableObject {
     private var hideWork: DispatchWorkItem?
     private var showWork: DispatchWorkItem?
     private var cancellables: Set<AnyCancellable> = []
+    private var accessibilityPoll: Timer?
     private var startedAt: Date?
     private var profile: CleanupProfile = .standard
     private var pressedAt: Date?
@@ -92,6 +93,23 @@ final class DictationController: ObservableObject {
             permissionProblem = nil
         }
         if hasAccessibility, !hotkey.usesEventTap { hotkey.start() }  // upgrade to the event tap once trusted
+        watchForAccessibility()
+    }
+
+    /// Accessibility is granted in System Settings and macOS doesn't tell the app, so until the event tap is up,
+    /// look once a second; otherwise Esc and Fn+key stay unseen until a Local Flow window happens to re-check.
+    private func watchForAccessibility() {
+        if hotkey.usesEventTap {
+            accessibilityPoll?.invalidate()
+            accessibilityPoll = nil
+        } else if accessibilityPoll == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                if HotkeyMonitor.hasAccessibility { self?.refreshPermissions() }
+            }
+            timer.tolerance = 0.2
+            RunLoop.main.add(timer, forMode: .common)
+            accessibilityPoll = timer
+        }
     }
 
     private func hotkeyPressed() {
