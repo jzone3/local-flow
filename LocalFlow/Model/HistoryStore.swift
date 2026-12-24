@@ -16,6 +16,8 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     var error: String?
     /// File name when the entry came from a dropped/opened file rather than the microphone.
     var source: String?
+    /// Set when the dictation was cancelled with Esc: only the recording is kept, to transcribe on request.
+    var cancelled: Bool?
 
     var failed: Bool { error != nil }
 }
@@ -106,7 +108,8 @@ final class HistoryStore: ObservableObject {
         let stale = entries.filter { $0.date < audioCutoff && $0.audioFileName != nil }
         guard !expired.isEmpty || !stale.isEmpty || hasOrphans(olderThan: audioCutoff) else { return }
         (expired + stale).forEach { if let url = audioURL(for: $0) { try? FileManager.default.removeItem(at: url) } }
-        entries.removeAll { $0.date < cutoff }
+        // A cancelled dictation is only its recording; once that is gone there is nothing left to show.
+        entries.removeAll { $0.date < cutoff || ($0.cancelled == true && $0.date < audioCutoff) }
         for index in entries.indices where entries[index].date < audioCutoff { entries[index].audioFileName = nil }
         save()
         purgeOrphans(olderThan: audioCutoff)

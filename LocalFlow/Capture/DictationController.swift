@@ -31,6 +31,9 @@ final class DictationController: ObservableObject {
     private lazy var hotkey = HotkeyMonitor(hotkey: settings.hotkey)
     private let bar = DictationBarPanel()
     private var transcription: Task<Void, Never>?
+    /// The dictation being transcribed, as it would be kept if Esc cancels it now.
+    private var pendingEntry: HistoryEntry?
+    static let cancelledMessage = "Cancelled, not transcribed."
     private var hideWork: DispatchWorkItem?
     private var showWork: DispatchWorkItem?
     private var cancellables: Set<AnyCancellable> = []
@@ -117,7 +120,7 @@ final class DictationController: ObservableObject {
     private func hotkeyChorded() {
         taps.reset()
         ignoreNextRelease = false
-        cancel()
+        cancel(keepRecording: false)
     }
 
     private func beginRecording() {
@@ -182,10 +185,14 @@ final class DictationController: ObservableObject {
         let audioURL = HistoryStore.shared.newAudioURL(id: entryID)
         let wav = AudioRecorder.wavData(from: samples)
         try? wav.write(to: audioURL, options: [.atomic, .completeFileProtection])
+        pendingEntry = Self.cancelledEntry(entryID, audioURL: audioURL, duration: duration)
 
         transcription = Task { [weak self] in
             guard let self else { return }
-            defer { hotkey.escapeArmed = false }
+            defer {
+                hotkey.escapeArmed = false
+                if pendingEntry?.id == entryID { pendingEntry = nil }
+            }
             do {
                 let outcome = try await TranscriptionService().transcribe(samples: samples, profile: profile)
                 guard !Task.isCancelled else { return }
@@ -221,6 +228,13 @@ final class DictationController: ObservableObject {
                                              audioFileName: audioURL.lastPathComponent, details: details, error: error))
     }
 
+    /// A dictation cancelled with Esc: not transcribed, but the recording stays in History (for 5 minutes) with a
+    /// Transcribe button, so a stray Esc doesn't lose what was said.
+    private static func cancelledEntry(_ id: UUID, audioURL: URL, duration: Double) -> HistoryEntry {
+        HistoryEntry(id: id, date: Date(), text: "", rawText: "", engine: AppSettings.shared.engineLine, durationSeconds: duration,
+                     audioFileName: audioURL.lastPathComponent, error: cancelledMessage, cancelled: true)
+    }
+
     /// Transcribes a history entry's recording again (the menu's "Retry Last Dictation" and the Retry button in
     /// History). The text goes to the clipboard, not to the app in front: the cursor has long moved on.
     func retry(_ entry: HistoryEntry) {
@@ -235,6 +249,7 @@ final class DictationController: ObservableObject {
         transcription = Task { [weak self] in
             guard let self else { return }
             var updated = entry
+            updated.cancelled = nil
             do {
                 let outcome = try await TranscriptionService().transcribe(samples: samples, profile: .standard)
                 guard !Task.isCancelled else { return }
@@ -381,11 +396,28 @@ final class DictationController: ObservableObject {
                                   focusedRole: focused?.role, focusedDescription: focused?.description)
     }
 
-    func cancel() {
+    /// Esc: nothing is transcribed or pasted, but the recording is kept in History. `keepRecording: false` drops
+    /// it without a trace.
+    func cancel(keepRecording: Bool = true) {
         handsFree = false
         hotkey.escapeArmed = false
         transcription?.cancel()
-        if recorder.isRecording { _ = recorder.stop() }
+        if let entry = pendingEntry {  // Esc while transcribing
+            pendingEntry = nil
+            if keepRecording { HistoryStore.shared.add(entry) }
+            else if let url = HistoryStore.shared.audioURL(for: entry) { try? FileManager.default.removeItem(at: url) }
+        }
+        if recorder.isRecording {
+            let (samples, duration) = recorder.stop()
+            if keepRecording, state == .listening, AudioRecorder.hasPermission, duration > 0.35,
+               !SpeechGate.isSilentTap(samples, sampleRate: Int(AudioRecorder.sampleRate)) {
+                let id = UUID()
+                let url = HistoryStore.shared.newAudioURL(id: id)
+                if (try? AudioRecorder.wavData(from: samples).write(to: url, options: [.atomic, .completeFileProtection])) != nil {
+                    HistoryStore.shared.add(Self.cancelledEntry(id, audioURL: url, duration: duration))
+                }
+            }
+        }
         state = .idle
         bar.hide()
     }
