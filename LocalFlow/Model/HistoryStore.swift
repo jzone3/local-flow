@@ -2,26 +2,6 @@ import AppKit
 import Combine
 import Foundation
 
-struct HistoryEntry: Codable, Identifiable, Equatable {
-    let id: UUID
-    var date: Date
-    var text: String
-    var rawText: String
-    var engine: String
-    var durationSeconds: Double
-    var audioFileName: String?
-    /// Added later; entries written by older builds decode without it.
-    var details: TranscriptionDetails?
-    /// Set when the dictation failed: the recording is kept so it can be retried; `text` is empty.
-    var error: String?
-    /// File name when the entry came from a dropped/opened file rather than the microphone.
-    var source: String?
-    /// Set when the dictation was cancelled with Esc: only the recording is kept, to transcribe on request.
-    var cancelled: Bool?
-
-    var failed: Bool { error != nil }
-}
-
 /// Transcripts and their recordings: kept only on this Mac, only while the app is running (wiped on quit and on
 /// launch), and never longer than 12 hours.
 final class HistoryStore: ObservableObject {
@@ -97,20 +77,26 @@ final class HistoryStore: ObservableObject {
         purgeOrphans(olderThan: Date())
     }
 
-    /// Drops everything older than the retention window, including audio files with no index entry.
     /// Drops everything older than the retention window, and the voice recording of anything older than
     /// `AppSettings.audioRetention` (the text stays; Retry goes away with the file).
     func purge(now: Date = Date(), retention: TimeInterval = AppSettings.historyRetention,
                audioRetention: TimeInterval = AppSettings.audioRetention) {
-        let cutoff = now.addingTimeInterval(-retention)
         let audioCutoff = now.addingTimeInterval(-audioRetention)
-        let expired = entries.filter { $0.date < cutoff }
-        let stale = entries.filter { $0.date < audioCutoff && $0.audioFileName != nil }
-        guard !expired.isEmpty || !stale.isEmpty || hasOrphans(olderThan: audioCutoff) else { return }
-        (expired + stale).forEach { if let url = audioURL(for: $0) { try? FileManager.default.removeItem(at: url) } }
-        // A cancelled dictation is only its recording; once that is gone there is nothing left to show.
-        entries.removeAll { $0.date < cutoff || ($0.cancelled == true && $0.date < audioCutoff) }
-        for index in entries.indices where entries[index].date < audioCutoff { entries[index].audioFileName = nil }
+        let fates = entries.map { $0.fate(now: now, retention: retention, audioRetention: audioRetention) }
+        guard fates.contains(where: { $0 != .keep }) || hasOrphans(olderThan: audioCutoff) else { return }
+        for (entry, fate) in zip(entries, fates) where fate != .keep {
+            if let url = audioURL(for: entry) { try? FileManager.default.removeItem(at: url) }
+        }
+        entries = zip(entries, fates).compactMap { entry, fate in
+            switch fate {
+            case .keep: return entry
+            case .remove: return nil
+            case .dropAudio:
+                var kept = entry
+                kept.audioFileName = nil
+                return kept
+            }
+        }
         save()
         purgeOrphans(olderThan: audioCutoff)
     }

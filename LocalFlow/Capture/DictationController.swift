@@ -33,7 +33,6 @@ final class DictationController: ObservableObject {
     private var transcription: Task<Void, Never>?
     /// The dictation being transcribed, as it would be kept if Esc cancels it now.
     private var pendingEntry: HistoryEntry?
-    static let cancelledMessage = "Cancelled, not transcribed."
     private var hideWork: DispatchWorkItem?
     private var showWork: DispatchWorkItem?
     private var cancellables: Set<AnyCancellable> = []
@@ -166,7 +165,7 @@ final class DictationController: ObservableObject {
         let (samples, duration) = recorder.stop()
         // An accidental tap, or a short press with no sound in it, returns nothing. Longer quiet audio still goes to
         // the model (a low input level is not silence); if it hears nothing, `isHallucination` reports "Didn't catch anything."
-        guard duration > 0.35, !SpeechGate.isSilentTap(samples, sampleRate: Int(AudioRecorder.sampleRate)) else {
+        guard EscPolicy.isDictation(samples, duration: duration, sampleRate: Int(AudioRecorder.sampleRate)) else {
             state = .idle
             bar.hide()
             return
@@ -228,11 +227,8 @@ final class DictationController: ObservableObject {
                                              audioFileName: audioURL.lastPathComponent, details: details, error: error))
     }
 
-    /// A dictation cancelled with Esc: not transcribed, but the recording stays in History (for 5 minutes) with a
-    /// Transcribe button, so a stray Esc doesn't lose what was said.
     private static func cancelledEntry(_ id: UUID, audioURL: URL, duration: Double) -> HistoryEntry {
-        HistoryEntry(id: id, date: Date(), text: "", rawText: "", engine: AppSettings.shared.engineLine, durationSeconds: duration,
-                     audioFileName: audioURL.lastPathComponent, error: cancelledMessage, cancelled: true)
+        .cancelled(id: id, engine: AppSettings.shared.engineLine, duration: duration, audioFileName: audioURL.lastPathComponent)
     }
 
     /// Transcribes a history entry's recording again (the menu's "Retry Last Dictation" and the Retry button in
@@ -409,8 +405,9 @@ final class DictationController: ObservableObject {
         }
         if recorder.isRecording {
             let (samples, duration) = recorder.stop()
-            if keepRecording, state == .listening, AudioRecorder.hasPermission, duration > 0.35,
-               !SpeechGate.isSilentTap(samples, sampleRate: Int(AudioRecorder.sampleRate)) {
+            if EscPolicy.keepsRecording(keepRecording: keepRecording, listening: state == .listening,
+                                        microphoneAllowed: AudioRecorder.hasPermission, duration: duration,
+                                        samples: samples, sampleRate: Int(AudioRecorder.sampleRate)) {
                 let id = UUID()
                 let url = HistoryStore.shared.newAudioURL(id: id)
                 if (try? AudioRecorder.wavData(from: samples).write(to: url, options: [.atomic, .completeFileProtection])) != nil {
