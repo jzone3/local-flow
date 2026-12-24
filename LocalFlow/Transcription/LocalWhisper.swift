@@ -320,23 +320,38 @@ final class LocalWhisper: TranscriptionProvider {
         // Decided before queueing: a preload still running on the queue also counts as "loading".
         let needsLoad = !isReady(model)
         if needsLoad { DispatchQueue.main.async { self.onModelLoading?(true) } }
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                let loaded = { if needsLoad { DispatchQueue.main.async { self.onModelLoading?(false) } } }
-                do {
-                    let ctx = try self.loadedContext(for: model)
-                    loaded()
-                    let text = try self.run(ctx, request: request, model: model)
-                    continuation.resume(returning: TranscriptionResult(text: text, engine: engine))
-                } catch {
-                    loaded()
-                    continuation.resume(throwing: error)
+        // Cancelling the task (Cancel File Transcription, Esc) raises this; whisper.cpp checks it as it works.
+        let stop = StopFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    let loaded = { if needsLoad { DispatchQueue.main.async { self.onModelLoading?(false) } } }
+                    do {
+                        let ctx = try self.loadedContext(for: model)
+                        loaded()
+                        let text = try self.run(ctx, request: request, model: model, stop: stop)
+                        continuation.resume(returning: TranscriptionResult(text: text, engine: engine))
+                    } catch {
+                        loaded()
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            stop.raise()
         }
     }
 
-    private func run(_ ctx: OpaquePointer, request: TranscriptionRequest, model: WhisperModel) throws -> String {
+    /// Set from the cancelling thread, read by whisper.cpp's callbacks on its own threads.
+    private final class StopFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var raised = false
+        func raise() { lock.lock(); raised = true; lock.unlock() }
+        var isRaised: Bool { lock.lock(); defer { lock.unlock() }; return raised }
+    }
+
+    private func run(_ ctx: OpaquePointer, request: TranscriptionRequest, model: WhisperModel, stop: StopFlag) throws -> String {
+        guard !stop.isRaised else { throw TranscriptionError.cancelled }  // cancelled while waiting for the queue
         var samples = request.samples
         // whisper.cpp wants at least a second of audio; pad short clips with silence.
         let minimum = Int(AudioRecorder.sampleRate * 1.1)
@@ -360,6 +375,19 @@ final class LocalWhisper: TranscriptionProvider {
         params.temperature_inc = model == WhisperModel.all[2] ? 0 : 0.2
         params.no_speech_thold = 0.6
         params.translate = false
+        // Lets a cancelled transcription stop early instead of decoding the rest of the audio: whisper.cpp asks
+        // before each 30 s window and between compute steps.
+        let stopPointer = Unmanaged.passUnretained(stop).toOpaque()
+        params.encoder_begin_callback = { _, _, data in
+            guard let data else { return true }
+            return !Unmanaged<StopFlag>.fromOpaque(data).takeUnretainedValue().isRaised
+        }
+        params.encoder_begin_callback_user_data = stopPointer
+        params.abort_callback = { data in
+            guard let data else { return false }
+            return Unmanaged<StopFlag>.fromOpaque(data).takeUnretainedValue().isRaised
+        }
+        params.abort_callback_user_data = stopPointer
 
         let englishOnly = model.id.hasSuffix(".en")
         let language: String = englishOnly ? "en" : (request.language == "auto" ? "auto" : request.language)
@@ -379,6 +407,7 @@ final class LocalWhisper: TranscriptionProvider {
                 }
             }
         }
+        guard !stop.isRaised else { throw TranscriptionError.cancelled }
         guard status == 0 else { throw TranscriptionError.modelFailed("whisper_full returned \(status)") }
 
         var pieces: [String] = []

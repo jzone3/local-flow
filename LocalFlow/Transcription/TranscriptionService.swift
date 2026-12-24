@@ -111,15 +111,15 @@ final class TranscriptionService {
     func transcribeLong(samples: [Float], profile: CleanupProfile = .standard,
                         progress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }) async throws -> Outcome {
         let ranges = AudioChunker.ranges(samples)
-        guard ranges.count > 1 else { return try await transcribe(samples: samples, profile: profile) }
         let started = Date()
+        let parts = try await AudioChunker.transcribeParts(ranges, progress: { done, total in await progress(done, total) }) { range in
+            try await transcribe(samples: ranges.count > 1 ? Array(samples[range]) : samples, profile: profile)
+        }
+        if parts.count == 1 { return parts[0] }
         var text = "", rawText = "", engine = ""
         var warning: String?
         var details: TranscriptionDetails?
-        for (index, range) in ranges.enumerated() {
-            try Task.checkCancellation()
-            await progress(index, ranges.count)
-            let part = try await transcribe(samples: Array(samples[range]), profile: profile)
+        for part in parts {
             if details == nil { details = part.details }
             engine = part.engine
             warning = warning ?? part.warning

@@ -51,6 +51,27 @@ enum AudioChunker {
         }
     }
 
+    /// Runs `transcribe` on each part in order and returns what each gave back; `progress(done, total)` runs
+    /// before each part of a file that has more than one. Cancelling the task stops it with `CancellationError`:
+    /// before the next part starts, and also when the part that was with the engine comes back, so a file that
+    /// is a single part (anything under 5 minutes) never turns into a transcript after Cancel.
+    static func transcribeParts<Part>(_ ranges: [Range<Int>], progress: (Int, Int) async -> Void = { _, _ in },
+                                      transcribe: (Range<Int>) async throws -> Part) async throws -> [Part] {
+        var parts: [Part] = []
+        for (index, range) in ranges.enumerated() {
+            try Task.checkCancellation()
+            if ranges.count > 1 { await progress(index, ranges.count) }
+            do {
+                parts.append(try await transcribe(range))
+            } catch {
+                if Task.isCancelled { throw CancellationError() }  // an engine stopped by Cancel reports its own error
+                throw error
+            }
+            try Task.checkCancellation()
+        }
+        return parts
+    }
+
     /// Parts' texts meet with a paragraph break when the first ended a sentence, otherwise a space.
     static func join(_ head: String, _ tail: String) -> String {
         let tail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
