@@ -487,4 +487,118 @@ for hold in stride(from: 0.3, through: 5.0, by: 0.1) {
     expect(!fresh.released(at: 1.2 + hold), "taps: tap then a \(hold) s hold")
 }
 
+
+// Esc: what is kept
+func tone(_ seconds: Double, amplitude: Float) -> [Float] {
+    (0..<Int(seconds * Double(rate))).map { amplitude * Float(sin(Double($0) * 2 * .pi * 220 / Double(rate))) }
+}
+func silence(_ seconds: Double) -> [Float] { [Float](repeating: 0, count: Int(seconds * Double(rate))) }
+func kept(_ samples: [Float], keep: Bool = true, listening: Bool = true, mic: Bool = true) -> Bool {
+    EscPolicy.keepsRecording(keepRecording: keep, listening: listening, microphoneAllowed: mic,
+                             duration: Double(samples.count) / Double(rate), samples: samples, sampleRate: rate)
+}
+expect(kept(tone(300, amplitude: 0.1)), "esc: a five minute voice note is kept")
+expect(kept(tone(2, amplitude: 0.1)), "esc: two seconds of speech is kept")
+expect(kept(tone(0.5, amplitude: 0.1)), "esc: half a second of speech is kept")
+expect(kept(tone(0.36, amplitude: 0.1)), "esc: speech just over the tap length is kept")
+expect(kept(tone(60, amplitude: 0.004)), "esc: a quiet microphone is kept (-48 dB)")
+expect(kept(tone(60, amplitude: 0.0005)), "esc: a long, very quiet recording is kept rather than lost")
+expect(kept(silence(1) + tone(1, amplitude: 0.1)), "esc: speech after a pause is kept")
+expect(kept(tone(1, amplitude: 0.1) + silence(120)), "esc: speech followed by a long silence is kept")
+expect(!kept(tone(0.06, amplitude: 0.1)), "esc: an accidental tap leaves nothing")
+expect(!kept(tone(0.35, amplitude: 0.1)), "esc: exactly the tap length leaves nothing")
+expect(!kept(silence(0.65)), "esc: a short silent press leaves nothing")
+expect(!kept(tone(0.9, amplitude: 0.0005)), "esc: a short press with only room noise leaves nothing")
+expect(!kept([]), "esc: no audio leaves nothing")
+expect(!kept(tone(300, amplitude: 0.1), keep: false), "esc: a shortcut chord never keeps the recording")
+expect(!kept(tone(300, amplitude: 0.1), listening: false), "esc: nothing is kept when not listening")
+expect(!kept(tone(300, amplitude: 0.1), mic: false), "esc: nothing is kept when the microphone is turned off")
+// Esc keeps exactly what a normal dictation would have transcribed.
+for seconds in [0.0, 0.1, 0.35, 0.36, 0.5, 0.99, 1.0, 1.01, 2, 30, 300] {
+    for amplitude in [Float(0), 0.0005, 0.004, 0.05, 0.5] {
+        let samples = tone(seconds, amplitude: amplitude)
+        let duration = Double(samples.count) / Double(rate)
+        expect(kept(samples) == EscPolicy.isDictation(samples, duration: duration, sampleRate: rate),
+               "esc: same bar as a normal dictation (\(seconds) s at \(amplitude))")
+        expect(EscPolicy.isDictation(samples, duration: duration, sampleRate: rate)
+               == (duration > 0.35 && !SpeechGate.isSilentTap(samples, sampleRate: rate)),
+               "dictation gate unchanged (\(seconds) s at \(amplitude))")
+        expect(!kept(samples, keep: false), "esc: chord keeps nothing (\(seconds) s at \(amplitude))")
+    }
+}
+
+// HistoryEntry: cancelled rows
+let cancelID = UUID()
+let cancelDate = Date(timeIntervalSince1970: 1_800_000_000)
+let cancelledRow = HistoryEntry.cancelled(id: cancelID, date: cancelDate, engine: "Local · Whisper Tiny", duration: 301.5,
+                                          audioFileName: "\(cancelID.uuidString).wav")
+expect(cancelledRow.cancelled == true, "cancelled row: marked cancelled")
+expect(cancelledRow.text, "", "cancelled row: no text")
+expect(cancelledRow.rawText, "", "cancelled row: no raw text")
+expect(cancelledRow.error ?? "", "Cancelled, not transcribed.", "cancelled row: message")
+expect(cancelledRow.failed, "cancelled row: shown with the Transcribe button, like a failed one")
+expect(cancelledRow.audioFileName ?? "", "\(cancelID.uuidString).wav", "cancelled row: keeps its recording")
+expect(cancelledRow.durationSeconds == 301.5, "cancelled row: duration")
+expect(cancelledRow.id == cancelID && cancelledRow.date == cancelDate, "cancelled row: id and date")
+if let data = try? JSONEncoder().encode([cancelledRow]), let back = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
+    expect(back == [cancelledRow], "cancelled row: survives a save and load")
+} else {
+    expect(false, "cancelled row: encodes and decodes")
+}
+// History written before this field existed still loads.
+let oldJSON = """
+[{"id":"\(UUID().uuidString)","date":700000000,"text":"Hello there","rawText":"hello there","engine":"Local","durationSeconds":2.5,"audioFileName":"a.wav"},
+ {"id":"\(UUID().uuidString)","date":700000001,"text":"","rawText":"","engine":"Local","durationSeconds":4,"audioFileName":"b.wav","error":"Didn't catch anything."}]
+"""
+if let old = try? JSONDecoder().decode([HistoryEntry].self, from: Data(oldJSON.utf8)) {
+    expect(old.count == 2 && old.allSatisfy { $0.cancelled == nil }, "history from an older build loads, nothing cancelled")
+    expect(old[0].text, "Hello there", "history from an older build keeps its text")
+    expect(old[1].failed && old[1].cancelled != true, "an older failed row is still a Retry row")
+} else {
+    expect(false, "history from an older build decodes")
+}
+if let data = try? JSONEncoder().encode(cancelledRow), let json = String(data: data, encoding: .utf8) {
+    expect(json.contains("\"cancelled\":true"), "cancelled row: the flag is written")
+}
+var transcribedRow = cancelledRow
+transcribedRow.cancelled = nil
+transcribedRow.error = nil
+transcribedRow.text = "Hello"
+expect(!transcribedRow.failed && transcribedRow.cancelled == nil, "cancelled row: becomes a normal row once transcribed")
+if let data = try? JSONEncoder().encode(transcribedRow), let json = String(data: data, encoding: .utf8) {
+    expect(!json.contains("cancelled"), "transcribed row: the flag is gone from the file")
+}
+
+// HistoryEntry: retention (12 hours for text, 5 minutes for recordings)
+let day: TimeInterval = 12 * 60 * 60
+let fiveMinutes: TimeInterval = 5 * 60
+func fate(_ entry: HistoryEntry, age: TimeInterval) -> HistoryEntry.Fate {
+    entry.fate(now: entry.date.addingTimeInterval(age), retention: day, audioRetention: fiveMinutes)
+}
+var normalRow = cancelledRow
+normalRow.cancelled = nil
+normalRow.error = nil
+normalRow.text = "Hello"
+var failedRow = cancelledRow
+failedRow.cancelled = nil
+failedRow.error = "Didn't catch anything."
+var textOnlyRow = normalRow
+textOnlyRow.audioFileName = nil
+for age in [0.0, 1, 60, 299, 300] {
+    expect(fate(cancelledRow, age: age) == .keep, "retention: cancelled row stays for 5 minutes (\(age) s)")
+    expect(fate(normalRow, age: age) == .keep, "retention: normal row untouched for 5 minutes (\(age) s)")
+    expect(fate(failedRow, age: age) == .keep, "retention: failed row untouched for 5 minutes (\(age) s)")
+}
+for age in [300.5, 301, 600, 3600, day - 1, day] {
+    expect(fate(cancelledRow, age: age) == .remove, "retention: cancelled row goes with its recording (\(age) s)")
+    expect(fate(normalRow, age: age) == .dropAudio, "retention: normal row keeps its text, loses the recording (\(age) s)")
+    expect(fate(failedRow, age: age) == .dropAudio, "retention: failed row loses the recording only (\(age) s)")
+    expect(fate(textOnlyRow, age: age) == .keep, "retention: a row with no recording is left alone (\(age) s)")
+    expect(fate(transcribedRow, age: age) == .dropAudio, "retention: a cancelled row that was transcribed keeps its text (\(age) s)")
+}
+for row in [cancelledRow, normalRow, failedRow, textOnlyRow, transcribedRow] {
+    expect(fate(row, age: day + 1) == .remove, "retention: everything goes after 12 hours")
+    expect(fate(row, age: -60) == .keep, "retention: a clock that went backwards removes nothing")
+}
+
 if failures == 0 { print("core tests passed") } else { print("\(failures) failure(s)"); exit(1) }

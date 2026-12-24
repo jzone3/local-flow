@@ -94,7 +94,7 @@ private struct HistoryRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let error = entry.error {
-                Label { Text(error) } icon: { Icon("x-circle", size: 14).foregroundStyle(.red) }
+                Label { Text(error) } icon: { Icon("x-circle", size: 14).foregroundStyle(entry.cancelled == true ? Color.secondary : Color.red) }
                     .foregroundStyle(.secondary)
             } else {
                 Text(entry.text).textSelection(.enabled)
@@ -113,7 +113,7 @@ private struct HistoryRow: View {
                 Text(String(format: "%.0fs", entry.durationSeconds))
                 Spacer()
                 if entry.audioFileName != nil {
-                    Button("Retry") { controller.retry(entry) }
+                    Button(entry.cancelled == true ? "Transcribe" : "Retry") { controller.retry(entry) }
                         .help("Transcribe the recording again (kept for 5 minutes); the result goes to the clipboard")
                         .disabled(controller.state.isActive)
                 }
