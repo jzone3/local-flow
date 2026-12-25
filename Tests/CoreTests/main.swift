@@ -674,4 +674,91 @@ cancelledFirst.cancel()
 expect(await cancelledFirst.value, "cancel: before the first part starts, the engine is never asked")
 expect(((try? await AudioChunker.transcribeParts([Range<Int>]()) { _ in "text" }) ?? ["x"]).isEmpty, "file: no parts, no texts")
 
+// History Transcribe / Retry: Esc while it runs
+/// Retries with a fake engine. `escDuring`: Esc arrives while the engine works, which then finishes anyway
+/// (`engineThrows`: or stops with its own error, as the local model does).
+func runRetry(text: String = "Ship it on Friday.", escDuring: Bool = false, engineThrows: Bool = false) async -> HistoryEntry.RetryEnd {
+    let started = PartLog()
+    let task = Task { () -> HistoryEntry.RetryEnd in
+        await HistoryEntry.retryEnd {
+            started.start(0)
+            if escDuring {
+                while !Task.isCancelled { await Task.yield() }
+            }
+            if engineThrows { throw EngineDown() }
+            return HistoryEntry.RetryText(text: text, rawText: text.lowercased(), engine: "Whisper Best (local)", details: nil)
+        }
+    }
+    if escDuring {
+        while started.started.isEmpty { await Task.yield() }
+        task.cancel()
+    }
+    return await task.value
+}
+let retryNow = Date(timeIntervalSince1970: 1_800_000_500)
+let retried = HistoryEntry.RetryText(text: "Ship it on Friday.", rawText: "ship it on friday.", engine: "Whisper Best (local)", details: nil)
+let pastedRow = HistoryEntry(id: UUID(), date: cancelDate, text: "Old text", rawText: "old text", engine: "Whisper Tiny (local)",
+                           durationSeconds: 12, audioFileName: "done.wav")
+let timedOutRow = HistoryEntry(id: UUID(), date: cancelDate, text: "", rawText: "", engine: "OpenAI", durationSeconds: 12,
+                             audioFileName: "failed.wav", error: "The request timed out.")
+
+var retryEnd = await runRetry()
+expect(retryEnd == .transcribed(retried), "retry: left alone, it gives the transcript")
+retryEnd = await runRetry(escDuring: true)
+expect(retryEnd == .cancelled, "retry: Esc while it runs gives no transcript even though the engine finished")
+retryEnd = await runRetry(escDuring: true, engineThrows: true)
+expect(retryEnd == .cancelled, "retry: Esc with an engine that stops with its own error is cancelled, not failed")
+retryEnd = await runRetry(engineThrows: true)
+if case .failed = retryEnd {} else { expect(false, "retry: an engine failure without Esc is still a failure") }
+retryEnd = await runRetry(text: "Thanks for watching.")
+expect(retryEnd == .nothingHeard, "retry: a hallucinated transcript counts as nothing heard")
+retryEnd = await runRetry(text: "Thanks for watching.", escDuring: true)
+expect(retryEnd == .cancelled, "retry: Esc wins over nothing heard")
+let preCancelled = Task { () -> HistoryEntry.RetryEnd in
+    while !Task.isCancelled { await Task.yield() }
+    return await HistoryEntry.retryEnd { retried }
+}
+preCancelled.cancel()
+expect(await preCancelled.value == .cancelled, "retry: Esc before the engine answers")
+
+// Esc leaves every kind of row, and the clipboard, exactly as they were.
+for row in [cancelledRow, pastedRow, timedOutRow] {
+    let after = row.afterRetry(.cancelled, now: retryNow)
+    expect(after.entry == nil, "retry cancelled: the row is not rewritten (\(row.audioFileName ?? ""))")
+    expect(after.clipboard == nil, "retry cancelled: nothing goes to the clipboard (\(row.audioFileName ?? ""))")
+}
+// A cancelled dictation whose Transcribe was itself cancelled is still a Transcribe row, and can be done later.
+let stillCancelled = cancelledRow.afterRetry(.cancelled, now: retryNow).entry ?? cancelledRow
+expect(stillCancelled == cancelledRow && stillCancelled.cancelled == true && stillCancelled.audioFileName != nil,
+       "retry cancelled: a cancelled dictation keeps its recording and its Transcribe button")
+expect(stillCancelled.fate(now: cancelDate.addingTimeInterval(60), retention: 43_200, audioRetention: 300) == .keep,
+       "retry cancelled: the row stays for the rest of its five minutes")
+let later = stillCancelled.afterRetry(.transcribed(retried), now: retryNow)
+expect(later.clipboard ?? "", "Ship it on Friday.", "transcribe after a cancelled one: text goes to the clipboard")
+expect(later.entry?.text ?? "", "Ship it on Friday.", "transcribe after a cancelled one: the row gets its text")
+expect(later.entry?.cancelled == nil && later.entry?.error == nil, "transcribe after a cancelled one: no longer cancelled or failed")
+expect(later.entry?.date == retryNow && later.entry?.id == cancelID, "transcribe after a cancelled one: same row, now the newest")
+expect(later.entry?.audioFileName == cancelledRow.audioFileName, "transcribe after a cancelled one: recording still attached")
+// The other endings are unchanged.
+let redone = pastedRow.afterRetry(.transcribed(retried), now: retryNow)
+expect(redone.entry?.text ?? "", "Ship it on Friday.", "retry: new text replaces the old")
+expect(redone.entry?.engine ?? "", "Whisper Best (local)", "retry: engine updated")
+expect(redone.clipboard ?? "", "Ship it on Friday.", "retry: text goes to the clipboard")
+let unheard = cancelledRow.afterRetry(.nothingHeard, now: retryNow)
+expect(unheard.entry?.error ?? "", "Didn't catch anything.", "retry: nothing heard is shown on the row")
+expect(unheard.entry?.cancelled == nil && unheard.clipboard == nil, "retry: nothing heard clears cancelled, leaves the clipboard")
+expect(unheard.entry?.date == cancelDate, "retry: nothing heard keeps the row's date")
+let broke = pastedRow.afterRetry(.failed("{\"error\":1} Server down"), now: retryNow) { $0.replacingOccurrences(of: "{\"error\":1} ", with: "") }
+expect(broke.entry?.error ?? "", "Server down", "retry: a failure is shown in plain words")
+expect(broke.entry?.text ?? "", "Old text", "retry: a failure keeps the text the row already had")
+expect(broke.clipboard == nil, "retry: a failure leaves the clipboard")
+
+// Esc stays armed for the newest transcription when an older, cancelled one ends late.
+var runCounter = RunCounter()
+let firstRun = runCounter.begin()
+expect(runCounter.isLatest(firstRun), "runs: the only run is the latest")
+let secondRun = runCounter.begin()
+expect(!runCounter.isLatest(firstRun), "runs: a cancelled run ending late is not the latest, so Esc stays armed")
+expect(runCounter.isLatest(secondRun), "runs: the newest run switches Esc off when it ends")
+
 if failures == 0 { print("core tests passed") } else { print("\(failures) failure(s)"); exit(1) }

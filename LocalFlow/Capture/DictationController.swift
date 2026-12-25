@@ -31,6 +31,7 @@ final class DictationController: ObservableObject {
     private lazy var hotkey = HotkeyMonitor(hotkey: settings.hotkey)
     private let bar = DictationBarPanel()
     private var transcription: Task<Void, Never>?
+    private var runs = RunCounter()
     /// The dictation being transcribed, as it would be kept if Esc cancels it now.
     private var pendingEntry: HistoryEntry?
     private var hideWork: DispatchWorkItem?
@@ -203,11 +204,12 @@ final class DictationController: ObservableObject {
         let wav = AudioRecorder.wavData(from: samples)
         try? wav.write(to: audioURL, options: [.atomic, .completeFileProtection])
         pendingEntry = Self.cancelledEntry(entryID, audioURL: audioURL, duration: duration)
+        let run = runs.begin()
 
         transcription = Task { [weak self] in
             guard let self else { return }
             defer {
-                hotkey.escapeArmed = false
+                if runs.isLatest(run) { hotkey.escapeArmed = false }
                 if pendingEntry?.id == entryID { pendingEntry = nil }
             }
             do {
@@ -249,47 +251,42 @@ final class DictationController: ObservableObject {
         .cancelled(id: id, engine: AppSettings.shared.engineLine, duration: duration, audioFileName: audioURL.lastPathComponent)
     }
 
-    /// Transcribes a history entry's recording again (the menu's "Retry Last Dictation" and the Retry button in
-    /// History). The text goes to the clipboard, not to the app in front: the cursor has long moved on.
+    /// Transcribes a history entry's recording again (the menu's "Retry Last Dictation" and the Retry or
+    /// Transcribe button in History). The text goes to the clipboard, not to the app in front: the cursor has long
+    /// moved on. Esc stops it: the row and the clipboard stay as they were, so it can be transcribed later.
     func retry(_ entry: HistoryEntry) {
         guard !state.isActive, let url = HistoryStore.shared.audioURL(for: entry),
               let data = try? Data(contentsOf: url), let samples = AudioRecorder.samples(fromWAV: data) else {
             show(failure: "The recording is gone.")
             return
         }
+        hideWork?.cancel()
         transcribingText = TranscriptionService.transcribingLabel()
         state = .transcribing
         bar.show()
+        hotkey.escapeArmed = true
+        let run = runs.begin()
         transcription = Task { [weak self] in
             guard let self else { return }
-            var updated = entry
-            updated.cancelled = nil
-            do {
+            defer { if runs.isLatest(run) { hotkey.escapeArmed = false } }
+            let end = await HistoryEntry.retryEnd {
                 let outcome = try await TranscriptionService().transcribe(samples: samples, profile: .standard)
-                guard !Task.isCancelled else { return }
-                if TextCleanup.isHallucination(outcome.text) {
-                    updated.error = "Didn't catch anything."
-                    HistoryStore.shared.update(updated)
-                    show(failure: "Didn't catch anything.")
-                    return
-                }
-                updated.text = outcome.text
-                updated.rawText = outcome.rawText
-                updated.engine = outcome.engine
-                updated.details = outcome.details
-                updated.error = nil
-                updated.date = Date()  // a retried dictation is the newest thing that happened
-                HistoryStore.shared.update(updated)
+                return HistoryEntry.RetryText(text: outcome.text, rawText: outcome.rawText, engine: outcome.engine, details: outcome.details)
+            }
+            let result = entry.afterRetry(end, friendly: Self.friendly)
+            if let row = result.entry { HistoryStore.shared.update(row) }
+            if let text = result.clipboard {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(outcome.text, forType: .string)
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+            switch end {
+            case .cancelled: break  // cancel() already put the bar away
+            case .transcribed:
                 lastWarning = Self.copiedMessage
                 state = .done
                 scheduleHide(after: 2.5)
-            } catch {
-                guard !Task.isCancelled else { return }
-                updated.error = Self.friendly(error.localizedDescription)
-                HistoryStore.shared.update(updated)
-                show(failure: error.localizedDescription)
+            case .nothingHeard: show(failure: HistoryEntry.nothingHeardMessage)
+            case .failed(let message): show(failure: message)
             }
         }
     }

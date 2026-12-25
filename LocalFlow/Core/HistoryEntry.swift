@@ -42,6 +42,74 @@ extension HistoryEntry {
     }
 }
 
+// Retry / Transcribe from History
+extension HistoryEntry {
+    static let nothingHeardMessage = "Didn't catch anything."
+
+    struct RetryText: Equatable {
+        var text: String
+        var rawText: String
+        var engine: String
+        var details: TranscriptionDetails?
+    }
+
+    enum RetryEnd: Equatable {
+        case transcribed(RetryText)
+        case nothingHeard
+        case failed(String)
+        /// Esc while it ran.
+        case cancelled
+    }
+
+    /// Runs one retry and says how it ended. Once the task is cancelled the answer is `.cancelled` whatever the
+    /// engine did: finished anyway, or stopped with an error of its own.
+    static func retryEnd(_ transcribe: () async throws -> RetryText) async -> RetryEnd {
+        do {
+            let result = try await transcribe()
+            if Task.isCancelled { return .cancelled }
+            return TextCleanup.isHallucination(result.text) ? .nothingHeard : .transcribed(result)
+        } catch {
+            if Task.isCancelled || error is CancellationError { return .cancelled }
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// What a finished retry does to this row (nil: leave it as it is) and what it puts on the clipboard (nil:
+    /// nothing). A cancelled retry changes neither, so the row keeps its recording and its Transcribe button.
+    func afterRetry(_ end: RetryEnd, now: Date = Date(), friendly: (String) -> String = { $0 }) -> (entry: HistoryEntry?, clipboard: String?) {
+        var updated = self
+        switch end {
+        case .cancelled:
+            return (nil, nil)
+        case .nothingHeard:
+            updated.cancelled = nil
+            updated.error = Self.nothingHeardMessage
+            return (updated, nil)
+        case .failed(let message):
+            updated.cancelled = nil
+            updated.error = friendly(message)
+            return (updated, nil)
+        case .transcribed(let result):
+            updated.cancelled = nil
+            updated.text = result.text
+            updated.rawText = result.rawText
+            updated.engine = result.engine
+            updated.details = result.details
+            updated.error = nil
+            updated.date = now  // a retried dictation is the newest thing that happened
+            return (updated, result.text)
+        }
+    }
+}
+
+/// Numbers the transcriptions as they start. One that ends late (cancelled with Esc, the model still winding down)
+/// must not switch Esc off for the one that replaced it.
+struct RunCounter {
+    private var latest = 0
+    mutating func begin() -> Int { latest += 1; return latest }
+    func isLatest(_ run: Int) -> Bool { run == latest }
+}
+
 /// What Esc does with the audio recorded so far.
 enum EscPolicy {
     /// Shorter than this is an accidental tap.
