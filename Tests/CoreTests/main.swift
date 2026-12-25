@@ -601,4 +601,77 @@ for row in [cancelledRow, normalRow, failedRow, textOnlyRow, transcribedRow] {
     expect(fate(row, age: -60) == .keep, "retention: a clock that went backwards removes nothing")
 }
 
+// Cancel File Transcription: a cancelled file never becomes a transcript, whichever part the engine was on.
+struct EngineDown: Error {}
+final class PartLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var startedParts: [Int] = [], progressCalls: [String] = []
+    func start(_ part: Int) { lock.lock(); startedParts.append(part); lock.unlock() }
+    func progress(_ done: Int, _ total: Int) { lock.lock(); progressCalls.append("\(done)/\(total)"); lock.unlock() }
+    var started: [Int] { lock.lock(); defer { lock.unlock() }; return startedParts }
+    var progressed: [String] { lock.lock(); defer { lock.unlock() }; return progressCalls }
+}
+enum FileEnd: Equatable { case transcript([String]), cancelled, failed }
+/// Transcribes `partCount` parts with a fake engine; Cancel is clicked while part `cancelDuring` is with the
+/// engine, which then finishes that part anyway (`engineThrows`: or reports its own error, as a stopped one does).
+func runFile(partCount: Int, cancelDuring: Int? = nil, engineThrows: Bool = false, failAt: Int? = nil) async -> (FileEnd, PartLog) {
+    let ranges = (0..<partCount).map { $0 * 10..<($0 + 1) * 10 }
+    let log = PartLog()
+    let task = Task { () -> FileEnd in
+        do {
+            let texts = try await AudioChunker.transcribeParts(ranges, progress: { done, total in log.progress(done, total) }) { range -> String in
+                let part = range.lowerBound / 10
+                log.start(part)
+                if part == failAt { throw EngineDown() }
+                if part == cancelDuring {
+                    while !Task.isCancelled { await Task.yield() }  // the engine keeps working until Cancel arrives
+                    if engineThrows { throw EngineDown() }
+                }
+                return "part \(part)"
+            }
+            return .transcript(texts)
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return .failed
+        }
+    }
+    if let cancelDuring {
+        while !log.started.contains(cancelDuring) { await Task.yield() }
+        task.cancel()
+    }
+    let end = await task.value
+    return (end, log)
+}
+
+var (fileEnd, fileLog) = await runFile(partCount: 1)
+expect(fileEnd == .transcript(["part 0"]), "file: a short file left alone is transcribed")
+expect(fileLog.progressed.isEmpty, "file: a single-part file shows no part count")
+(fileEnd, fileLog) = await runFile(partCount: 3)
+expect(fileEnd == .transcript(["part 0", "part 1", "part 2"]), "file: a long file left alone gives every part, in order")
+expect(fileLog.progressed == ["0/3", "1/3", "2/3"], "file: progress before each part")
+(fileEnd, fileLog) = await runFile(partCount: 1, cancelDuring: 0)
+expect(fileEnd == .cancelled, "cancel: a single-part file (the 68 s one) gives no transcript even though the engine finished it")
+(fileEnd, fileLog) = await runFile(partCount: 1, cancelDuring: 0, engineThrows: true)
+expect(fileEnd == .cancelled, "cancel: an engine that stops with its own error still counts as cancelled, not failed")
+(fileEnd, fileLog) = await runFile(partCount: 3, cancelDuring: 0)
+expect(fileEnd == .cancelled, "cancel: during the first part of three")
+expect(fileLog.started == [0], "cancel: the parts after the cancelled one never start")
+expect(fileLog.progressed == ["0/3"], "cancel: no progress for parts that never start")
+(fileEnd, fileLog) = await runFile(partCount: 3, cancelDuring: 1)
+expect(fileEnd == .cancelled && fileLog.started == [0, 1], "cancel: during the middle part")
+(fileEnd, fileLog) = await runFile(partCount: 3, cancelDuring: 2)
+expect(fileEnd == .cancelled, "cancel: during the last part gives no transcript")
+(fileEnd, fileLog) = await runFile(partCount: 3, cancelDuring: 2, engineThrows: true)
+expect(fileEnd == .cancelled, "cancel: during the last part, engine stopped with an error")
+(fileEnd, fileLog) = await runFile(partCount: 3, failAt: 1)
+expect(fileEnd == .failed && fileLog.started == [0, 1], "file: an engine failure without Cancel is still a failure")
+let cancelledFirst = Task { () -> Bool in
+    while !Task.isCancelled { await Task.yield() }
+    do { _ = try await AudioChunker.transcribeParts([0..<10]) { _ in "text" }; return false } catch { return error is CancellationError }
+}
+cancelledFirst.cancel()
+expect(await cancelledFirst.value, "cancel: before the first part starts, the engine is never asked")
+expect(((try? await AudioChunker.transcribeParts([Range<Int>]()) { _ in "text" }) ?? ["x"]).isEmpty, "file: no parts, no texts")
+
 if failures == 0 { print("core tests passed") } else { print("\(failures) failure(s)"); exit(1) }

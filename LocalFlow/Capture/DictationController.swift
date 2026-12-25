@@ -310,12 +310,12 @@ final class DictationController: ObservableObject {
         }
     }
 
-    /// Stops the file in progress (after the current part) and forgets the ones waiting.
-    /// The part already with the engine finishes first (whisper.cpp can't be interrupted mid-decode), so the bar
-    /// says what's happening in the meantime.
+    /// Stops the file in progress and forgets the ones waiting. Nothing of it is kept: no transcript, no History
+    /// row, nothing on the clipboard. The local model stops within a few seconds (at its next checkpoint), so
+    /// the bar says what's happening in the meantime.
     func cancelFiles() {
         fileQueue.removeAll()
-        if fileRunning { transcribingText = "Cancelling after this part…" }
+        if fileRunning { transcribingText = "Cancelling…" }
         fileTask?.cancel()
     }
 
@@ -343,6 +343,7 @@ final class DictationController: ObservableObject {
         transcribingText = "Transcribing \(name)…"
         do {
             let outcome = try await TranscriptionService().transcribeLong(samples: samples, profile: .standard) { [weak self] done, total in
+                guard !Task.isCancelled else { return }  // keep "Cancelling…" on the bar
                 self?.transcribingText = "Transcribing \(name) · part \(done + 1) of \(total)"
             }
             if TextCleanup.isHallucination(outcome.text) {
