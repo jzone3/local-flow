@@ -250,7 +250,7 @@ final class UpdateChecker: NSObject, ObservableObject, URLSessionDownloadDelegat
                     confirm.addButton(withTitle: "Cancel")
                     self.present(confirm) { response in
                         if response == .alertFirstButtonReturn {
-                            self.relaunch(replacing: bundleURL, with: staged, cleaning: workDir)
+                            self.relaunch(replacing: bundleURL, with: staged, cleaning: workDir, version: release.version)
                         } else {
                             try? FileManager.default.removeItem(at: staged)
                             try? FileManager.default.removeItem(at: workDir)
@@ -328,36 +328,46 @@ final class UpdateChecker: NSObject, ObservableObject, URLSessionDownloadDelegat
         }
     }
 
-    /// Hands the swap to a detached shell that waits for this process to exit, so the bundle is never replaced while
-    /// running. A failed rename puts the old app back and clears the check date so the next launch offers the update again.
-    private func relaunch(replacing old: URL, with staged: URL, cleaning workDir: URL) {
+    /// Swaps the bundles while still running, so a failed swap is reported instead of relaunching the old version into
+    /// the same update prompt. A detached shell then waits for this process to exit, deletes the old bundle and reopens the app.
+    private func relaunch(replacing current: URL, with staged: URL, cleaning workDir: URL, version: Version) {
+        let old: URL
+        do {
+            old = try BundleSwap.swap(current: current, staged: staged)
+        } catch {
+            failInstall(error, staged: staged, workDir: workDir, version: version)
+            return
+        }
         let script = """
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        if mv "$2" "$2.old" && mv "$3" "$2"; then
-          rm -rf "$2.old"
-        else
-          mv "$2.old" "$2" 2>/dev/null; rm -rf "$3"; defaults delete "$5" "$6" 2>/dev/null
-        fi
-        rm -rf "$4"
+        rm -rf "$3" "$4"
         open "$2"
         """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script, "sh", String(ProcessInfo.processInfo.processIdentifier), old.path, staged.path, workDir.path,
-                             Bundle.main.bundleIdentifier ?? "", Self.lastCheckKey]
+        process.arguments = ["-c", script, "sh", String(ProcessInfo.processInfo.processIdentifier), current.path, old.path, workDir.path]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
-            try? FileManager.default.removeItem(at: staged)
-            try? FileManager.default.removeItem(at: workDir)
-            finishDownload()
-            present(alert("The update couldn't be installed.", error.localizedDescription))
+            // Undo the swap: nothing would reopen the app after it quits.
+            if (try? FileManager.default.moveItem(at: current, to: staged)) != nil {
+                try? FileManager.default.moveItem(at: old, to: current)
+            }
+            failInstall(error, staged: staged, workDir: workDir, version: version)
             return
         }
         NSApp.terminate(nil)
+    }
+
+    private func failInstall(_ error: Error, staged: URL, workDir: URL, version: Version) {
+        try? FileManager.default.removeItem(at: staged)
+        try? FileManager.default.removeItem(at: workDir)
+        finishDownload()
+        present(alert("The update couldn't be installed.",
+                      "\(error.localizedDescription) Version \(version) can be downloaded from GitHub instead."))
     }
 
     // MARK: - Alerts
