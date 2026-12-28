@@ -642,6 +642,15 @@ expect(swept.dropFirst().first?.error == failedRow.error, "sweep: a failed row k
 expect(RecordingSweep.withoutMissingRecordings([transcribedRow], existing: []).first?.text == transcribedRow.text,
        "sweep: a cancelled row that was transcribed keeps its text")
 
+// A retry that outlives its recording: the finished row must not get its Retry back.
+var retriedRow = normalRow
+retriedRow.text = "Hello again"
+let afterRetry = RecordingSweep.withoutMissingRecordings([retriedRow], existing: [])
+expect(afterRetry.first?.text == "Hello again", "sweep: a retry that outlives its recording keeps the new text")
+expect(afterRetry.first?.audioFileName == nil, "sweep: a retry that outlives its recording does not bring Retry back")
+expect(RecordingSweep.withoutMissingRecordings([retriedRow], existing: [sweptName]).first?.audioFileName == sweptName,
+       "sweep: a retry whose recording is still there keeps Retry")
+
 // Cancel File Transcription: a cancelled file never becomes a transcript, whichever part the engine was on.
 struct EngineDown: Error {}
 final class PartLog: @unchecked Sendable {

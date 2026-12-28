@@ -77,6 +77,9 @@ final class HistoryStore: ObservableObject {
     /// Replaces an entry; the list stays newest-first, so a re-dated (retried) entry moves to the top.
     func update(_ entry: HistoryEntry) {
         guard entries.contains(where: { $0.id == entry.id }) else { return }
+        // A retry holds the entry as it was when it started; its recording may have been deleted since.
+        let existing = Set(audioFiles().map(\.url.lastPathComponent))
+        guard let entry = RecordingSweep.withoutMissingRecordings([entry], existing: existing).first else { return }
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: entries.firstIndex { $0.date < entry.date } ?? entries.endIndex)
         save()
