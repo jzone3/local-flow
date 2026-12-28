@@ -379,7 +379,7 @@ final class DictationController: ObservableObject {
             scheduleHide(after: 2.5)
         } catch {
             if Task.isCancelled || error is CancellationError {  // Cancel File Transcription: leave nothing behind
-                try? FileManager.default.removeItem(at: audioURL)
+                HistoryStore.shared.discardRecording(at: audioURL)
                 state = .idle
                 bar.hide()
                 return
@@ -420,7 +420,7 @@ final class DictationController: ObservableObject {
         if let entry = pendingEntry {  // Esc while transcribing
             pendingEntry = nil
             if keepRecording { HistoryStore.shared.add(entry) }
-            else if let url = HistoryStore.shared.audioURL(for: entry) { try? FileManager.default.removeItem(at: url) }
+            else if let url = HistoryStore.shared.audioURL(for: entry) { HistoryStore.shared.discardRecording(at: url) }
         }
         if recorder.isRecording {
             let (samples, duration) = recorder.stop()
