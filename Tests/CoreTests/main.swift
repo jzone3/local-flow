@@ -674,4 +674,37 @@ cancelledFirst.cancel()
 expect(await cancelledFirst.value, "cancel: before the first part starts, the engine is never asked")
 expect(((try? await AudioChunker.transcribeParts([Range<Int>]()) { _ in "text" }) ?? ["x"]).isEmpty, "file: no parts, no texts")
 
+// BundleSwap
+do {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("bundle-swap-\(ProcessInfo.processInfo.processIdentifier)")
+    defer { try? fm.removeItem(at: dir) }
+    let current = dir.appendingPathComponent("App.app"), staged = dir.appendingPathComponent(".App.app.update")
+    func make(_ url: URL, _ version: String) {
+        try? fm.removeItem(at: url)
+        try! fm.createDirectory(at: url, withIntermediateDirectories: true)
+        try! version.write(to: url.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+    }
+    func version(_ url: URL) -> String { (try? String(contentsOf: url.appendingPathComponent("version"), encoding: .utf8)) ?? "missing" }
+
+    make(current, "old"); make(staged, "new")
+    make(dir.appendingPathComponent(".App.app.old"), "leftover")
+    let old = try! BundleSwap.swap(current: current, staged: staged)
+    expect(version(current), "new", "swap: the new bundle is at the app's path")
+    expect(version(old), "old", "swap: the old bundle is kept for the caller, replacing a leftover")
+    expect(!fm.fileExists(atPath: staged.path), "swap: nothing left at the staged path")
+
+    try? fm.removeItem(at: old)
+    make(current, "old")
+    expect((try? BundleSwap.swap(current: current, staged: staged)) == nil, "swap: a missing staged bundle throws")
+    expect(version(current), "old", "swap: the app is back in place after a failed swap")
+    expect(!fm.fileExists(atPath: old.path), "swap: no old copy left after a failed swap")
+
+    make(staged, "new")
+    try! fm.setAttributes([.immutable: true], ofItemAtPath: current.path)
+    expect((try? BundleSwap.swap(current: current, staged: staged)) == nil, "swap: a bundle that can't be renamed throws")
+    expect(version(current), "old", "swap: a bundle that can't be renamed stays")
+    try! fm.setAttributes([.immutable: false], ofItemAtPath: current.path)
+}
+
 if failures == 0 { print("core tests passed") } else { print("\(failures) failure(s)"); exit(1) }
