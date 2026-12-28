@@ -11,6 +11,8 @@ final class HistoryStore: ObservableObject {
     let directory: URL
     private let indexURL: URL
     private var purgeTimer: Timer?
+    /// File names of recordings whose transcription hasn't produced an entry yet.
+    private var inFlight: Set<String> = []
 
     init(directory: URL = AppSettings.supportDirectory.appendingPathComponent("History", isDirectory: true)) {
         self.directory = directory
@@ -31,6 +33,7 @@ final class HistoryStore: ObservableObject {
     /// Removes everything in the History folder, index included. Called on launch and on quit.
     func wipe() {
         entries = []
+        inFlight = []
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         files.forEach { try? FileManager.default.removeItem(at: $0) }
     }
@@ -47,11 +50,26 @@ final class HistoryStore: ObservableObject {
         entry.audioFileName.map { directory.appendingPathComponent($0) }
     }
 
+    /// Where a new recording goes. It counts as being transcribed, so the cleanup leaves it alone, until its entry
+    /// is added or `discardRecording` drops it.
     func newAudioURL(id: UUID) -> URL {
-        directory.appendingPathComponent("\(id.uuidString).wav")
+        let url = directory.appendingPathComponent("\(id.uuidString).wav")
+        inFlight.insert(url.lastPathComponent)
+        return url
+    }
+
+    /// Deletes a recording that never became an entry (a cancelled file, a shortcut chord).
+    func discardRecording(at url: URL) {
+        inFlight.remove(url.lastPathComponent)
+        try? FileManager.default.removeItem(at: url)
     }
 
     func add(_ entry: HistoryEntry) {
+        if let url = audioURL(for: entry) {
+            inFlight.remove(url.lastPathComponent)
+            // The recording's 5 minutes start when its row appears, not when a long transcription began.
+            try? FileManager.default.setAttributes([.modificationDate: entry.date], ofItemAtPath: url.path)
+        }
         entries.insert(entry, at: 0)
         save()
     }
@@ -59,6 +77,9 @@ final class HistoryStore: ObservableObject {
     /// Replaces an entry; the list stays newest-first, so a re-dated (retried) entry moves to the top.
     func update(_ entry: HistoryEntry) {
         guard entries.contains(where: { $0.id == entry.id }) else { return }
+        // A retry holds the entry as it was when it started; its recording may have been deleted since.
+        let existing = Set(audioFiles().map(\.url.lastPathComponent))
+        guard let entry = RecordingSweep.withoutMissingRecordings([entry], existing: existing).first else { return }
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: entries.firstIndex { $0.date < entry.date } ?? entries.endIndex)
         save()
@@ -71,45 +92,45 @@ final class HistoryStore: ObservableObject {
     }
 
     func clear() {
-        entries.forEach { if let url = audioURL(for: $0) { try? FileManager.default.removeItem(at: url) } }
         entries = []
         save()
-        purgeOrphans(olderThan: Date())
+        deleteRecordings(olderThan: .distantFuture)
     }
 
     /// Drops everything older than the retention window, and the voice recording of anything older than
     /// `AppSettings.audioRetention` (the text stays; Retry goes away with the file).
     func purge(now: Date = Date(), retention: TimeInterval = AppSettings.historyRetention,
                audioRetention: TimeInterval = AppSettings.audioRetention) {
-        let audioCutoff = now.addingTimeInterval(-audioRetention)
-        let fates = entries.map { $0.fate(now: now, retention: retention, audioRetention: audioRetention) }
-        guard fates.contains(where: { $0 != .keep }) || hasOrphans(olderThan: audioCutoff) else { return }
-        for (entry, fate) in zip(entries, fates) where fate != .keep {
-            if let url = audioURL(for: entry) { try? FileManager.default.removeItem(at: url) }
-        }
-        entries = zip(entries, fates).compactMap { entry, fate in
-            switch fate {
-            case .keep: return entry
-            case .remove: return nil
+        let before = entries
+        var kept: [HistoryEntry] = []
+        for entry in entries {
+            switch entry.fate(now: now, retention: retention, audioRetention: audioRetention) {
+            case .keep: kept.append(entry)
+            case .remove: break
             case .dropAudio:
-                var kept = entry
-                kept.audioFileName = nil
-                return kept
+                var textOnly = entry
+                textOnly.audioFileName = nil
+                kept.append(textOnly)
             }
         }
-        save()
-        purgeOrphans(olderThan: audioCutoff)
+        entries = kept
+        deleteRecordings(olderThan: now.addingTimeInterval(-audioRetention))
+        if entries != before { save() }
     }
 
-    private func hasOrphans(olderThan cutoff: Date) -> Bool {
-        audioFiles().contains { ($0.modified ?? .distantPast) < cutoff }
-    }
-
-    private func purgeOrphans(olderThan cutoff: Date) {
+    /// Deletes the recordings no entry points at and the ones older than `cutoff`, except those still being
+    /// transcribed, then takes Retry off any entry left without its recording.
+    private func deleteRecordings(olderThan cutoff: Date) {
+        let files = audioFiles()
         let known = Set(entries.compactMap(\.audioFileName))
-        for file in audioFiles() where !known.contains(file.url.lastPathComponent) || (file.modified ?? .distantPast) < cutoff {
+        let expired = Set(RecordingSweep.expired(files.map { ($0.url.lastPathComponent, $0.modified) }, known: known,
+                                                 inFlight: inFlight, cutoff: cutoff))
+        for file in files where expired.contains(file.url.lastPathComponent) {
             try? FileManager.default.removeItem(at: file.url)
         }
+        let existing = Set(files.map(\.url.lastPathComponent)).subtracting(expired)
+        let left = RecordingSweep.withoutMissingRecordings(entries, existing: existing)
+        if left != entries { entries = left }
     }
 
     private func audioFiles() -> [(url: URL, modified: Date?)] {

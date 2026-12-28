@@ -601,6 +601,56 @@ for row in [cancelledRow, normalRow, failedRow, textOnlyRow, transcribedRow] {
     expect(fate(row, age: -60) == .keep, "retention: a clock that went backwards removes nothing")
 }
 
+// RecordingSweep: the cleanup never deletes a recording that is still being transcribed, and never leaves a row
+// offering Retry for a recording that is gone.
+let sweepNow = Date(timeIntervalSince1970: 1_800_000_000)
+let sweepCutoff = sweepNow.addingTimeInterval(-fiveMinutes)
+func wavAged(_ name: String, _ age: TimeInterval?) -> (name: String, modified: Date?) {
+    (name, age.map { sweepNow.addingTimeInterval(-$0) })
+}
+for age in [0.0, 60, 299, 301, 600, 3600] {
+    expect(RecordingSweep.expired([wavAged("file.wav", age)], known: [], inFlight: ["file.wav"], cutoff: sweepCutoff).isEmpty,
+           "sweep: a recording still being transcribed stays, however long it takes (\(age) s)")
+}
+expect(RecordingSweep.expired([wavAged("file.wav", nil)], known: [], inFlight: ["file.wav"], cutoff: sweepCutoff).isEmpty,
+       "sweep: a recording being transcribed stays even with no date")
+expect(RecordingSweep.expired([wavAged("file.wav", 0)], known: [], inFlight: ["file.wav"], cutoff: .distantFuture).isEmpty,
+       "sweep: Delete All leaves the recording being transcribed")
+expect(RecordingSweep.expired([wavAged("a.wav", 10), wavAged("b.wav", 10)], known: ["a.wav", "b.wav"], inFlight: [], cutoff: .distantFuture) == ["a.wav", "b.wav"],
+       "sweep: Delete All removes every other recording")
+expect(RecordingSweep.expired([wavAged("orphan.wav", 1)], known: [], inFlight: [], cutoff: sweepCutoff) == ["orphan.wav"],
+       "sweep: a recording no row points at goes right away")
+expect(RecordingSweep.expired([wavAged("row.wav", 299)], known: ["row.wav"], inFlight: [], cutoff: sweepCutoff).isEmpty,
+       "sweep: a row's recording stays for 5 minutes")
+expect(RecordingSweep.expired([wavAged("row.wav", 301)], known: ["row.wav"], inFlight: [], cutoff: sweepCutoff) == ["row.wav"],
+       "sweep: a row's recording goes after 5 minutes")
+expect(RecordingSweep.expired([wavAged("row.wav", nil)], known: ["row.wav"], inFlight: [], cutoff: sweepCutoff) == ["row.wav"],
+       "sweep: a row's recording with no date goes")
+expect(RecordingSweep.expired([wavAged("old.wav", 400), wavAged("busy.wav", 400), wavAged("new.wav", 5), wavAged("stray.wav", 5)],
+                              known: ["old.wav", "new.wav"], inFlight: ["busy.wav"], cutoff: sweepCutoff) == ["old.wav", "stray.wav"],
+       "sweep: only the old and the unowned recordings go")
+
+let sweptName = normalRow.audioFileName ?? ""
+expect(!sweptName.isEmpty, "sweep: the test rows have a recording")
+expect(RecordingSweep.withoutMissingRecordings([normalRow, failedRow, cancelledRow, textOnlyRow], existing: [sweptName])
+       == [normalRow, failedRow, cancelledRow, textOnlyRow], "sweep: rows whose recording is still there are untouched")
+let swept = RecordingSweep.withoutMissingRecordings([normalRow, failedRow, cancelledRow, textOnlyRow], existing: [])
+expect(swept.count == 3, "sweep: a cancelled row goes when its recording is gone")
+expect(swept.allSatisfy { $0.audioFileName == nil }, "sweep: no row keeps a Retry for a recording that is gone")
+expect(swept.first?.text == "Hello", "sweep: the transcript stays when its recording goes")
+expect(swept.dropFirst().first?.error == failedRow.error, "sweep: a failed row keeps its message when its recording goes")
+expect(RecordingSweep.withoutMissingRecordings([transcribedRow], existing: []).first?.text == transcribedRow.text,
+       "sweep: a cancelled row that was transcribed keeps its text")
+
+// A retry that outlives its recording: the finished row must not get its Retry back.
+var retriedRow = normalRow
+retriedRow.text = "Hello again"
+let afterRetry = RecordingSweep.withoutMissingRecordings([retriedRow], existing: [])
+expect(afterRetry.first?.text == "Hello again", "sweep: a retry that outlives its recording keeps the new text")
+expect(afterRetry.first?.audioFileName == nil, "sweep: a retry that outlives its recording does not bring Retry back")
+expect(RecordingSweep.withoutMissingRecordings([retriedRow], existing: [sweptName]).first?.audioFileName == sweptName,
+       "sweep: a retry whose recording is still there keeps Retry")
+
 // Cancel File Transcription: a cancelled file never becomes a transcript, whichever part the engine was on.
 struct EngineDown: Error {}
 final class PartLog: @unchecked Sendable {
